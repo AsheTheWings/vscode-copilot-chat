@@ -1,6 +1,6 @@
 {
-	"name": "copilot-chat",
-	"displayName": "GitHub Copilot Chat",
+	"name": "copilot-chat-ashe",
+	"displayName": "GitHub Copilot Chat Ashe",
 	"description": "AI chat features powered by Copilot",
 	"version": "0.44.0",
 	"build": "1",

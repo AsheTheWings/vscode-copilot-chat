@@ -42,6 +42,7 @@ import { ChatToolCalls } from '../panel/toolCalling';
 import { AgentUserMessage, AgentUserMessageCustomizations, getUserMessagePropsFromAgentProps, getUserMessagePropsFromTurn } from './agentPrompt';
 import { DefaultOpenAIKeepGoingReminder } from './openai/defaultOpenAIPrompt';
 import { SimpleSummarizedHistory } from './simpleSummarizedHistoryPrompt';
+import { buildStrippedSummaryParts, STRIP_TRUNCATION_NOTICE } from './strippedConversationHistory';
 
 export interface ConversationHistorySummarizationPromptProps extends SummarizedAgentHistoryProps {
 	readonly simpleMode?: boolean;
@@ -556,7 +557,8 @@ export class SummarizedConversationHistory extends PromptElement<SummarizedAgent
 
 enum SummaryMode {
 	Simple = 'simple',
-	Full = 'full'
+	Full = 'full',
+	Strip = 'strip',
 }
 
 interface SummarizationResult {
@@ -617,7 +619,9 @@ class ConversationHistorySummarizer {
 
 	private async getSummaryWithFallback(propsInfo: ISummarizedConversationHistoryInfo): Promise<SummarizationResult> {
 		const forceMode = this.configurationService.getConfig<string | undefined>(ConfigKey.Advanced.AgentHistorySummarizationMode);
-		if (forceMode === SummaryMode.Simple) {
+		if (forceMode === SummaryMode.Strip) {
+			return await this.getStrippedSummary(propsInfo);
+		} else if (forceMode === SummaryMode.Simple) {
 			return await this.getSummary(SummaryMode.Simple, propsInfo);
 		} else {
 			try {
@@ -630,6 +634,70 @@ class ConversationHistorySummarizer {
 				return await this.getSummary(SummaryMode.Simple, propsInfo);
 			}
 		}
+	}
+
+	/**
+	 * Strip mode: no LLM call. Walks the turn/round tree and keeps only user
+	 * messages and full assistant reasoning + response text. All tool calls and
+	 * results are discarded. The Markdown output is token-counted via the same
+	 * `sizing` mechanism used by the Full/Simple paths. If the assembled text
+	 * exceeds the effective budget, the *oldest* parts are dropped one-by-one
+	 * until it fits — mirroring the budget-check in {@link handleSummarizationResponse}
+	 * but truncating instead of throwing.
+	 */
+	private async getStrippedSummary(propsInfo: ISummarizedConversationHistoryInfo): Promise<SummarizationResult> {
+		const stopwatch = new StopWatch(false);
+		const { header, parts } = buildStrippedSummaryParts(propsInfo.props.promptContext);
+
+		const effectiveBudget = this.props.maxSummaryTokens
+			? Math.min(this.sizing.tokenBudget, this.props.maxSummaryTokens)
+			: this.sizing.tokenBudget;
+
+		// Drop the oldest parts until the assembled text fits within the token budget.
+		let dropFrom = 0;
+		while (dropFrom < parts.length) {
+			const truncated = dropFrom > 0;
+			const assembled = header + (truncated ? STRIP_TRUNCATION_NOTICE : '') + parts.slice(dropFrom).join('');
+			const tokens = await this.sizing.countTokens(assembled);
+			if (tokens <= effectiveBudget) {
+				this.logInfo(`strip-mode summary: ${tokens} tokens, dropped ${dropFrom} oldest parts.`, SummaryMode.Strip);
+				this.sendSummarizationTelemetry('success', '', this.props.endpoint.model, SummaryMode.Strip, stopwatch.elapsed(), undefined);
+				const syntheticResult: FetchSuccess<string> = {
+					type: ChatFetchResponseType.Success,
+					value: assembled,
+					requestId: '',
+					serverRequestId: undefined,
+					usage: undefined,
+					resolvedModel: this.props.endpoint.model,
+				};
+				return {
+					result: syntheticResult,
+					model: this.props.endpoint.model,
+					summarizationMode: SummaryMode.Strip,
+					durationMs: stopwatch.elapsed(),
+				};
+			}
+			dropFrom++;
+		}
+
+		// All parts dropped — summary is just the header. Shouldn't happen in practice
+		// but keeps the method total and avoids a throw so the agent can continue.
+		this.logInfo(`strip-mode: all parts dropped, returning header only.`, SummaryMode.Strip);
+		this.sendSummarizationTelemetry('success', '', this.props.endpoint.model, SummaryMode.Strip, stopwatch.elapsed(), undefined);
+		const syntheticResult: FetchSuccess<string> = {
+			type: ChatFetchResponseType.Success,
+			value: header,
+			requestId: '',
+			serverRequestId: undefined,
+			usage: undefined,
+			resolvedModel: this.props.endpoint.model,
+		};
+		return {
+			result: syntheticResult,
+			model: this.props.endpoint.model,
+			summarizationMode: SummaryMode.Strip,
+			durationMs: stopwatch.elapsed(),
+		};
 	}
 
 	private logInfo(message: string, mode: SummaryMode): void {
